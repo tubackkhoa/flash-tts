@@ -24,8 +24,46 @@ ROOT = Path(__file__).resolve().parents[1]
 VOICES = ["vn_trucly", "vn_minhquan", "vs_thuydung", "vs_adam"]
 
 
+ONES = "không một hai ba bốn năm sáu bảy tám chín".split()
+# Spellings that sound the same count as the same word: a tone mark on either
+# vowel (hoà/hòa), i or y (kĩ/kỹ) and the number words that vary by region.
+SAME = {"lăm": "năm", "mốt": "một", "tư": "bốn", "lẻ": "linh", "ngàn": "nghìn", "nhăm": "năm"}
+TONE_SWAP = {a + b: c + d for a, b, c, d in (
+    *zip("ooooo", "àáảãạ", "òóỏõọ", "aaaaa"), *zip("ooooo", "èéẻẽẹ", "òóỏõọ", "eeeee"),
+    *zip("uuuuu", "ỳýỷỹỵ", "ùúủũụ", "yyyyy"))}
+Y_TO_I = str.maketrans("yýỳỷỹỵ", "iíìỉĩị")
+
+
+def spell_number(n: int) -> list[str]:
+    """Northern reading of 0..999999, as the text normalizer writes it."""
+    if n < 10:
+        return [ONES[n]]
+    if n < 100:
+        tens, one = divmod(n, 10)
+        out = ["mười"] if tens == 1 else [ONES[tens], "mươi"]
+        return out + ([ONES[one]] if one else [])
+    if n < 1000:
+        hundreds, rest = divmod(n, 100)
+        tail = [] if not rest else (["linh", ONES[rest]] if rest < 10 else spell_number(rest))
+        return [ONES[hundreds], "trăm"] + tail
+    thousands, rest = divmod(n, 1000)
+    tail = [] if not rest else ((["không", "trăm"] if rest < 100 else []) + (
+        ["linh", ONES[rest]] if rest < 10 else spell_number(rest)))
+    return spell_number(thousands) + ["nghìn"] + tail
+
+
 def words(text: str) -> list[str]:
-    return re.sub(r"[^\w\s]", " ", unicodedata.normalize("NFC", text).lower()).split()
+    out = []
+    for w in re.sub(r"[^\w\s]", " ", unicodedata.normalize("NFC", text).lower()).split():
+        if w.isdigit() and len(w) < 7:
+            out += [SAME.get(x, x) for x in spell_number(int(w))]
+            continue
+        if w[-2:] in TONE_SWAP and not w.startswith("qu"):
+            w = w[:-2] + TONE_SWAP[w[-2:]]
+        if re.fullmatch(r"(h|k|l|m|s|t|v)[yýỳỷỹỵ]", w):
+            w = w.translate(Y_TO_I)
+        out.append(SAME.get(w, w))
+    return out
 
 
 def edits(a, b) -> int:
@@ -96,10 +134,13 @@ def main() -> int:
     ap.add_argument("--wav-dir", help="Score existing audio and skip synthesis")
     ap.add_argument("--voices", default=",".join(VOICES))
     ap.add_argument("--synth-only", action="store_true")
+    ap.add_argument("--rescore", action="store_true", help="Score the transcripts already in asr.jsonl")
     args = ap.parse_args()
 
     only = args.voices.split(",")
     lines = Path(args.lines).read_text(encoding="utf-8").splitlines()
+    if args.lines.endswith(".jsonl"):
+        lines = [json.loads(x)["text"] for x in lines]
     out = Path(args.wav_dir or args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     if not args.wav_dir:
@@ -107,19 +148,25 @@ def main() -> int:
     if args.synth_only:
         return 0
 
-    transcribe = load_asr()
+    old = out / "asr.jsonl"
+    if args.rescore:
+        heard = {(r["voice"], r["ref"]): r["asr"] for r in map(json.loads, old.read_text(encoding="utf-8").splitlines())}
+    else:
+        asr = load_asr()
+    transcribe = lambda voice, i, text: heard[voice, text] if args.rescore else asr(out / f"{voice}_{i:02d}.wav")  # noqa: E731
     rows, tot = [], np.zeros(4)
     for voice in only:
         acc = np.zeros(4)
         for i, text in enumerate(lines):
-            hyp = transcribe(out / f"{voice}_{i:02d}.wav")
+            hyp = transcribe(voice, i, text)
             r, h = words(text), words(hyp)
             acc += [edits(r, h), len(r), edits(" ".join(r), " ".join(h)), len(" ".join(r))]
             rows.append({"voice": voice, "ref": text, "asr": hyp.strip()})
         tot += acc
         print(f"{voice:12s} syllable_err={acc[0] / acc[1]:.1%} char_err={acc[2] / acc[3]:.1%}", flush=True)
     print(f"{'all':12s} syllable_err={tot[0] / tot[1]:.1%} char_err={tot[2] / tot[3]:.1%}")
-    (out / "asr.jsonl").write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows), encoding="utf-8")
+    if not args.rescore:
+        (out / "asr.jsonl").write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows), encoding="utf-8")
     return 0
 
 
