@@ -51,7 +51,6 @@ from onnxruntime.quantization import QuantType, quantize_dynamic
 from chotu_tts.cli.hub import get_pt_model_path, get_vocab_path
 from chotu_tts.cli.textnorm import text_to_phoneme_ids
 from chotu_tts.models.v03 import ChotuV03Predictor, ChotuV03Vocoder
-from chotu_tts.models.v03.predictor import apply_rope, exclusive_self_attention_proj
 from chotu_tts.models.v03.vocoder import (
     BLK_PADS,
     CONV_BUF_LEN,
@@ -121,6 +120,11 @@ def make_radix16x32_tables() -> tuple[np.ndarray, ...]:
     return f16_re, f16_im, f32_re, f32_im, tw_re, tw_im
 
 
+def _channel_norm(norm: nn.Module, x_t: torch.Tensor) -> torch.Tensor:
+    """ChannelNorm1d on [B, T, C], as one LayerNormalization node."""
+    return F.layer_norm(x_t, (norm.weight.numel(),), norm.weight.view(-1), norm.bias.view(-1), norm.eps)
+
+
 def _looped_block_forward_step(
     blk: nn.Module,
     x_chunk: torch.Tensor,
@@ -129,74 +133,61 @@ def _looped_block_forward_step(
     commit_len: torch.Tensor,
     film: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Exact streaming step for LoopedXSASWABlock (num_sinks=2, exact window+lookahead)."""
-    bsz, chunk_len, _ = x_chunk.shape
-    device = x_chunk.device
+    """Exact streaming step for LoopedXSASWABlock (batch 1, num_sinks=2, exact window+lookahead).
 
-    pos_off_t = pos_offset.reshape(1).to(device=device, dtype=torch.int64)
-    c_len_t = commit_len.reshape(1).to(device=device, dtype=torch.int64)
-    c_end = c_len_t[0]
+    Written for few graph nodes: q/k and k/v share their rotary, concat and
+    slice steps, and shapes are constants, because on small chunks the runtime
+    spends more time between nodes than inside them.
+    """
+    n_sink, win, n_head, d_head = blk.num_sinks, blk.window, blk.num_heads, blk.head_dim
+    c_len = commit_len.reshape(1)
+    c_end = c_len[0]
+    pos_off = pos_offset.reshape(1)
 
-    chunk_pos = pos_off_t + torch.arange(chunk_len, device=device, dtype=torch.int64)
-    cache_pos = pos_off_t - blk.window + torch.arange(blk.window, device=device, dtype=torch.int64)
-    cos, sin = blk._rope_cos_sin(chunk_pos)
+    # Key positions: cache then chunk. Sinks are always visible.
+    n_key = win + x_chunk.shape[1]
+    k_pos = pos_off - win + torch.arange(n_key, dtype=torch.int64)
+    q_pos = k_pos[win:]
+    rel = k_pos.unsqueeze(0) - q_pos.unsqueeze(1)
+    valid = (rel > -win) & (rel <= blk.lookahead) & (k_pos >= 0).unsqueeze(0)
+    bias = torch.where(valid, torch.tensor(0.0), torch.tensor(-1e9))
+    bias = F.pad(bias, (n_sink, 0))
 
-    q_pos = chunk_pos.unsqueeze(1)
-    k_cache_pos = cache_pos.unsqueeze(0)
-    k_chunk_pos = chunk_pos.unsqueeze(0)
+    freqs = q_pos.to(torch.float32).unsqueeze(-1) * blk.inv_freq
+    cos, sin = torch.cos(freqs), torch.sin(freqs)
+    rot_cos = torch.cat((cos, cos), dim=-1)
+    rot_sin = torch.cat((-sin, sin), dim=-1)
+    swap = torch.arange(d_head).roll(d_head // 2)
 
-    sink_valid = torch.ones((chunk_len, blk.num_sinks), device=device, dtype=torch.bool)
-    cache_valid = (
-        (k_cache_pos >= 0)
-        & (k_cache_pos >= (q_pos - blk.window + 1))
-        & (k_cache_pos <= (q_pos + blk.lookahead))
-    )
-    chunk_valid = (k_chunk_pos >= (q_pos - blk.window + 1)) & (
-        k_chunk_pos <= (q_pos + blk.lookahead)
-    )
-    valid = torch.cat((sink_valid, cache_valid, chunk_valid), dim=1).unsqueeze(0).unsqueeze(0)
-
-    neg_inf = torch.tensor(-1e9, device=device, dtype=x_chunk.dtype)
-    zero = torch.tensor(0.0, device=device, dtype=x_chunk.dtype)
-    attn_bias = torch.where(valid, zero, neg_inf)
-
+    caches = kv_cache.reshape(blk.num_loops, 2, n_head, win, d_head).unbind(0)
+    films = film.reshape(2 * blk.num_loops, 1, blk.dim).split(1, dim=0) if film is not None else None
     h = x_chunk
     new_cache_layers: list[torch.Tensor] = []
-
     for loop_idx in range(blk.num_loops):
         h_in = blk.norm1(h + blk.loop_emb[loop_idx])
-        if film is not None:
-            sc = film[:, loop_idx, 0].unsqueeze(1)
-            sh = film[:, loop_idx, 1].unsqueeze(1)
-            h_in = h_in * (1.0 + sc) + sh
+        if films is not None:
+            h_in = h_in * films[2 * loop_idx] + films[2 * loop_idx + 1]
 
-        qkv = blk.qkv(h_in).view(bsz, chunk_len, 3, blk.num_heads, blk.head_dim)
-        q = apply_rope(qkv[:, :, 0].transpose(1, 2), cos, sin)
-        k = apply_rope(qkv[:, :, 1].transpose(1, 2), cos, sin)
-        v = qkv[:, :, 2].transpose(1, 2)
+        # [3, heads, T, d_head]
+        qkv = blk.qkv(h_in).reshape(-1, 3, n_head, d_head).permute(1, 2, 0, 3)
+        qk, v = qkv.split((2, 1), dim=0)
+        qk = qk * rot_cos + qk[..., swap] * rot_sin
+        q, k = qk.split(1, dim=0)
 
-        k_cache = kv_cache[loop_idx, 0]
-        v_cache = kv_cache[loop_idx, 1]
-        sk = blk.sink_k[loop_idx].expand(bsz, -1, -1, -1)
-        sv = blk.sink_v[loop_idx].expand(bsz, -1, -1, -1)
+        sinks = torch.cat((blk.sink_k[loop_idx], blk.sink_v[loop_idx]), dim=0)
+        kv_full = torch.cat((sinks, caches[loop_idx], torch.cat((k, v), dim=0)), dim=2)
+        new_cache_layers.append(kv_full[:, :, n_sink + c_end : n_sink + c_end + win])
+        k_full, v_full = kv_full.split(1, dim=0)
 
-        k_full = torch.cat((sk, k_cache, k), dim=2)
-        v_full = torch.cat((sv, v_cache, v), dim=2)
-
-        scores = torch.matmul(q, k_full.transpose(-2, -1)) * blk.scale
-        attn = torch.softmax(scores + attn_bias, dim=-1)
+        attn = torch.softmax(torch.matmul(q, k_full.transpose(-2, -1)) * blk.scale + bias, dim=-1)
         y = torch.matmul(attn, v_full)
-
-        z = exclusive_self_attention_proj(y, v)
-        z = z.transpose(1, 2).contiguous().view(bsz, chunk_len, blk.dim)
-        h = h + blk.out_proj(z)
+        # Exclusive self-attention: drop the part of y along v.
+        s = torch.linalg.norm(v, dim=-1, keepdim=True) + 1e-6
+        z = y - ((y * v).sum(dim=-1, keepdim=True) / (s * s)) * v
+        h = h + blk.out_proj(z.permute(0, 2, 1, 3).reshape(1, -1, blk.dim))
         h = h + blk.ffn(blk.norm2(h))
 
-        k_new = torch.cat((k_cache, k[:, :, :c_end, :]), dim=2)[:, :, -blk.window :, :]
-        v_new = torch.cat((v_cache, v[:, :, :c_end, :]), dim=2)[:, :, -blk.window :, :]
-        new_cache_layers.append(torch.stack((k_new, v_new), dim=0))
-
-    return h, torch.stack(new_cache_layers, dim=0), pos_off_t + c_len_t
+    return h, torch.stack(new_cache_layers, dim=0).unsqueeze(2), pos_off + c_len
 
 
 class StreamingChotuV03TTS(nn.Module):
@@ -246,6 +237,12 @@ class StreamingChotuV03TTS(nn.Module):
         noise_pos = torch.zeros((1,), dtype=torch.int64)
         return enc_kv, dec_kv, enc_pos, dec_pos, stem_buf, conv_buf, phase_state, ola_tail, noise_pos
 
+    @staticmethod
+    def _film_table(film: torch.Tensor, n: int, dim: int) -> torch.Tensor:
+        """[2 * n, 1, dim]: multiplier (1 + scale) and shift of each layer in turn."""
+        ones = torch.tensor([1.0, 0.0]).view(1, 2, 1)
+        return (film.reshape(n, 2, dim) + ones).reshape(2 * n, 1, dim)
+
     def _rfft_512(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         n_batch = x.shape[0]
         x_mat = x.reshape(n_batch, 16, 32).transpose(1, 2)
@@ -280,65 +277,47 @@ class StreamingChotuV03TTS(nn.Module):
         v_80: torch.Tensor,
         mcep_80: torch.Tensor,
         bap_80: torch.Tensor,
-        lat_80: torch.Tensor,
-        energy_80: torch.Tensor,
+        feat_halo: torch.Tensor,
         dec_spk: torch.Tensor,
         stem_buf: torch.Tensor,
         conv_buf: torch.Tensor,
         phase_state: torch.Tensor,
         ola_tail: torch.Tensor,
         noise_pos: torch.Tensor,
-        next_x80: torch.Tensor,
+        t_commit: torch.Tensor,
     ):
         voc = self.voc
-        bsz = log_f0_80.shape[0]
+        bsz = 1
         t_syn = log_f0_80.shape[1]
-        v_c = torch.clamp(v_80, 0.0, 1.0)
-        feat = torch.cat(
-            [
-                ((log_f0_80 - 5.2) * 2.5).unsqueeze(-1),
-                v_c.unsqueeze(-1),
-                mcep_80 * 0.25,
-                bap_80,
-                lat_80,
-                energy_80.unsqueeze(-1),
-            ],
-            dim=-1,
-        ).transpose(1, 2)  # [1, 88, t_syn]
+        v_c = v_80  # already a sigmoid, so within 0..1
 
         # Stem with la=1 lookahead halo + unfolded MatMul (fast INT8 MatMul).
-        s_cat = torch.cat([stem_buf, feat, next_x80], dim=2)  # [1, 88, t_syn + 4]
+        s_cat = torch.cat([stem_buf, feat_halo], dim=2)  # [1, 88, t_syn + 4]
         new_stem_buf = s_cat[:, :, -(voc.stem_pad_left + voc.la) : -voc.la]
-        s_t = s_cat.transpose(1, 2)
-        s_unfold = torch.cat(
-            [s_t[:, 0:-4, :], s_t[:, 1:-3, :], s_t[:, 2:-2, :], s_t[:, 3:-1, :], s_t[:, 4:, :]],
-            dim=2,
-        )  # [1, t_syn, 440]
+        unfold = torch.arange(t_syn).unsqueeze(1) + torch.arange(5)
+        s_unfold = s_cat.transpose(1, 2)[:, unfold].reshape(1, -1, voc.in_dim * 5)
         w_stem = voc.stem[0].weight.permute(0, 2, 1).reshape(voc.dim, voc.in_dim * 5)
-        h = voc.stem[1](F.linear(s_unfold, w_stem, voc.stem[0].bias).transpose(1, 2))
+        h_t = _channel_norm(voc.stem[1], F.linear(s_unfold, w_stem, voc.stem[0].bias))
 
-        film = voc.voc_film(dec_spk).view(bsz, len(voc.blocks), 2, voc.dim)
+        films = self._film_table(voc.voc_film(dec_spk), len(voc.blocks), voc.dim).split(1, dim=0)
         new_bufs = []
-        off = 0
-        for bi, (blk, pad_l) in enumerate(zip(voc.blocks, BLK_PADS)):
-            h, nb = blk.forward_stream(
-                h,
-                conv_buf[:, :, off : off + pad_l],
-                film[:, bi, 0].unsqueeze(-1),
-                film[:, bi, 1].unsqueeze(-1),
-            )
-            new_bufs.append(nb)
-            off += pad_l
+        for bi, (blk, buf) in enumerate(zip(voc.blocks, conv_buf.split(BLK_PADS, dim=2))):
+            x_cat = torch.cat([buf, h_t.transpose(1, 2)], dim=2)
+            new_bufs.append(x_cat[:, :, -blk.pad_left :])
+            g = _channel_norm(blk.norm, blk.dwconv(x_cat).transpose(1, 2))
+            g = g * films[2 * bi] + films[2 * bi + 1]
+            g = F.silu(F.linear(g, blk.pw1.weight.squeeze(-1), blk.pw1.bias))
+            h_t = h_t + F.linear(g, blk.pw2.weight.squeeze(-1), blk.pw2.bias)
         new_conv_buf = torch.cat(new_bufs, dim=2)
 
-        h_norm_t = voc.out_norm(h).transpose(1, 2)
+        h_norm_t = _channel_norm(voc.out_norm, h_t)
         raw_r = voc.tilt_head(h_norm_t)
         h48 = F.gelu(voc.head0(h_norm_t))
 
         # Continuous phase across streaming chunks.
         n_samples = t_syn * voc.hop_out
         two_pi = 2.0 * math.pi
-        f0_s = torch.exp(torch.clamp(log_f0_80, 3.85, 6.2))
+        f0_s = torch.exp(log_f0_80)  # already clamped by the caller
         dphi = (two_pi / FS) * f0_s * voc.hop_out
         dphi = dphi - two_pi * torch.floor(dphi / two_pi)
         p_end = phase_state.unsqueeze(1) + torch.cumsum(dphi, dim=1)
@@ -372,9 +351,7 @@ class StreamingChotuV03TTS(nn.Module):
         base_idx = (noise_pos[0] + torch.arange(t_syn, device=log_f0_80.device, dtype=torch.long)) * 7
         idx = base_idx % 64
         c_idx = base_idx % 32
-        new_noise_pos = noise_pos + torch.sum(
-            torch.ones_like(log_f0_80[0], dtype=torch.int64)
-        ).reshape(1)
+        new_noise_pos = noise_pos + t_commit
         xn_re = voc.noise_re[idx].unsqueeze(0)
         xn_im = voc.noise_im[idx].unsqueeze(0)
         creak_g = 0.15 * torch.sigmoid(voc.creak_head(h48)) * v_c.unsqueeze(-1)
@@ -483,7 +460,7 @@ class StreamingChotuV03TTS(nn.Module):
 
         # 3. Streaming frame decoder (native 80 Hz, W=122, LA=4, 2 sinks, per-loop FiLM).
         dec_commit_len = t_commit.reshape(1)
-        dec_film = p.dec_film(dec_spk).view(1, p.dec_loops, 2, p.dec_dim)
+        dec_film = self._film_table(p.dec_film(dec_spk), p.dec_loops, p.dec_dim)
         h_dec = p.dec_in(torch.cat([exp_enc, pos_feats], dim=-1)) + p.dec_spk_proj(dec_spk).unsqueeze(1)
         h_dec, new_dec_kv, new_dec_pos = _looped_block_forward_step(
             p.decoder, h_dec, dec_kv, dec_pos, commit_len=dec_commit_len, film=dec_film
@@ -496,11 +473,11 @@ class StreamingChotuV03TTS(nn.Module):
         latent_all = out[:, :, 2 + p.n_mcep + p.n_bap : 2 + p.n_mcep + p.n_bap + p.n_latent]
         energy_all = out[:, :, -1]
 
-        # Build la=1 lookahead halo [1, 88, 1] at frame T_commit.
-        feat_80_all = torch.cat(
+        # Vocoder features of the committed frames plus one frame of lookahead (zero past the end).
+        feat_all = torch.cat(
             [
                 ((log_f0_all - 5.2) * 2.5).unsqueeze(-1),
-                torch.clamp(voicing_all, 0.0, 1.0).unsqueeze(-1),
+                voicing_all.unsqueeze(-1),
                 mcep_all * 0.25,
                 bap_all,
                 latent_all,
@@ -508,8 +485,7 @@ class StreamingChotuV03TTS(nn.Module):
             ],
             dim=-1,
         ).transpose(1, 2)
-        feat_80_pad = F.pad(feat_80_all, (0, 1), mode="constant", value=0.0)
-        next_x80 = feat_80_pad[:, :, t_commit : t_commit + 1]
+        feat_halo = F.pad(feat_all, (0, 1))[:, :, : t_commit + 1]
 
         # 4. Streaming 80 Hz vocoder.
         (
@@ -524,15 +500,14 @@ class StreamingChotuV03TTS(nn.Module):
             voicing_all[:, :t_commit],
             mcep_all[:, :t_commit, :],
             bap_all[:, :t_commit, :],
-            latent_all[:, :t_commit, :],
-            energy_all[:, :t_commit],
+            feat_halo,
             dec_spk,
             stem_buf,
             conv_buf,
             phase_state,
             ola_tail,
             noise_pos,
-            next_x80,
+            dec_commit_len,
         )
         return (
             audio_chunk,
