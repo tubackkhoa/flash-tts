@@ -199,6 +199,8 @@ class StreamingChotuV03TTS(nn.Module):
         super().__init__()
         self.pred = pred.eval()
         self.voc = voc.eval()
+        # Future frames a committed frame can depend on: each decoder loop looks ahead, then the vocoder one frame.
+        self.dec_reach = pred.decoder.num_loops * pred.decoder.lookahead + 1
 
         # Drop voice_table from the exported graph so voices live externally in voices/*.bin.
         if hasattr(self.pred, "voice_table"):
@@ -436,8 +438,10 @@ class StreamingChotuV03TTS(nn.Module):
         ).to(torch.int64)
         ends = torch.cumsum(durs_all, dim=0)
         starts = ends - durs_all
-        t_all = ends[-1]
         t_commit = ends[c_len[0] - 1]
+        # Frames beyond the decoder's reach cannot change the committed ones, so a long
+        # phoneme lookahead (which the encoder needs to be exact) costs almost nothing here.
+        t_all = torch.clamp(ends[-1], max=t_commit + self.dec_reach)
 
         frame_idx = torch.arange(t_all, dtype=torch.int64, device=durs_all.device)
         phoneme_idx = torch.sum((frame_idx.unsqueeze(1) >= ends.unsqueeze(0)).to(torch.int64), dim=1)
