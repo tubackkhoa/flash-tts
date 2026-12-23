@@ -207,6 +207,16 @@ The `chotu-tts` wheel ships **inference only**. Data prep, training, and helper 
 - **[`training/README.md`](training/README.md)** — 3-stage training recipe (duration → decoder → end-to-end with MPD/MRD + optional WSS/UTMOS), held-out eval, streaming ONNX export, and [`scripts/`](training/README.md#helper-scripts) wrappers.
 - **[`examples/README.md`](examples/README.md)** — Runnable inference scripts plus the end-to-end Google Colab GPU notebook and local CPU walkthrough.
 
+### Native engine for Apple silicon
+
+[`native/`](native/) holds an experimental engine in C for one voice, built on Apple's Accelerate. On an M1 Pro it makes
+speech about 650x faster than real time on one core and 3,500x on ten. A local page shows the speed live:
+
+```bash
+PYTHONPATH=. python native/export_weights.py CKPT.pt   # once per model; needs its vocab.json (--vocab)
+PYTHONPATH=. python native/serve.py                    # then open http://127.0.0.1:8080
+```
+
 ## Project Layout
 
 ```text
