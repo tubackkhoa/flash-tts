@@ -1,5 +1,6 @@
 const $ = (id) => document.getElementById(id);
 const RATE = 24000;
+const LEAD = 0.12; // seconds of head start before the first sound
 const worker = new Worker("./worker.js", { type: "module" });
 let ctx, playAt = 0, job = 0, chunks = [], sources = [];
 
@@ -22,7 +23,8 @@ function speak() {
   const text = $("text").value.trim();
   if (!text || $("speak").disabled) return;
   stop();
-  ctx ??= new AudioContext();
+  // At the model's own rate the browser does not resample each chunk, so joins are exact.
+  ctx ??= new AudioContext({ sampleRate: RATE });
   ctx.resume();
   playAt = 0;
   chunks = [];
@@ -38,7 +40,8 @@ function play(audio) {
   const src = ctx.createBufferSource();
   src.buffer = buf;
   src.connect(ctx.destination);
-  playAt = Math.max(playAt, ctx.currentTime + 0.03);
+  // Late chunk (or the first): restart with enough lead to cover the next one, on a whole sample.
+  if (playAt < ctx.currentTime + 0.01) playAt = Math.ceil((ctx.currentTime + LEAD) * RATE) / RATE;
   src.start(playAt);
   playAt += buf.duration;
   sources.push(src);
@@ -88,4 +91,4 @@ worker.onerror = (e) => status(`Không tải được mô hình: ${e.message ?? 
 $("speak").onclick = speak;
 $("stop").onclick = () => { stop(); status("Đã dừng."); };
 $("text").onkeydown = (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) speak(); };
-worker.postMessage({ type: "init", ep: new URLSearchParams(location.search).get("ep") });
+worker.postMessage({ type: "init", voice: $("voice").value, ep: new URLSearchParams(location.search).get("ep") });

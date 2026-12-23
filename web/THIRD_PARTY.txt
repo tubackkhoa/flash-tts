@@ -1,4 +1,5 @@
 onnxruntime-web 1.31.1, MIT, Copyright (c) Microsoft Corporation, https://github.com/microsoft/onnxruntime
+The WebAssembly file may be a reduced build made with scripts/build_ort_web.sh.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -19,3 +20,5 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 uccharan 1.2.2, Apache-2.0, see vendor/uccharan/LICENSE and NOTICE.
+The WebAssembly file may be a modified build: languages other than Vietnamese and English are removed
+(web/uccharan_vi_en.patch, built with scripts/build_uccharan_web.sh).
