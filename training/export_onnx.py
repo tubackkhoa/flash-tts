@@ -780,6 +780,7 @@ def main() -> None:
         model_output=str(raw_int8),
         op_types_to_quantize=["MatMul", "Gemm"],
         nodes_to_exclude=exclude_nodes,
+        per_channel=True,  # one scale per output column: near-FP32 quality for a few KB
         weight_type=QuantType.QUInt8,
     )
     int8_info = dedup_and_optimize_onnx(raw_int8, int8_path, run_ort_basic=False, pack_fp16_tables=True)
@@ -794,6 +795,7 @@ def main() -> None:
         model_output=str(raw_min),
         op_types_to_quantize=["MatMul", "Gemm"],
         nodes_to_exclude=exclude_nodes,
+        per_channel=True,  # one scale per output column: near-FP32 quality for a few KB
         weight_type=QuantType.QUInt8,
     )
     m_min = onnx.load(str(raw_min))
