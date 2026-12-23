@@ -9,6 +9,10 @@ const g2p = import("./vi_g2p.js");
 g2p.catch(() => {}); // boot() reports it
 
 const FIXED = new Set(["phoneme_chunk", "voice_vec", "commit_len"]);
+// Phonemes sent ahead of each piece. The text encoder looks 8 ahead (4 passes of 2) and the frame
+// decoder a few more; with fewer, a piece is spoken without the context the model was trained
+// with and words come out less clearly. The model skips frame work for phonemes this far ahead.
+const LOOKAHEAD = 16;
 const STATES = {
   enc_kv: [4, 2, 1, 4, 60, 24], dec_kv: [4, 2, 1, 4, 122, 40], enc_pos: [1], dec_pos: [1],
   stem_buf: [1, 88, 3], conv_buf: [1, 120, 90], phase_state: [1], ola_tail: [1, 212], noise_pos: [1],
@@ -72,7 +76,7 @@ async function speak({ job, text, voice }) {
     while (pos < ids.length) {
       if (job !== current) return;
       const commit = Math.min(chunk, ids.length - pos);
-      const win = ids.slice(pos, pos + commit + 2);
+      const win = ids.slice(pos, pos + commit + LOOKAHEAD);
       const t = performance.now();
       const out = await session.run({
         phoneme_chunk: new ort.Tensor("int64", BigInt64Array.from(win, BigInt), [1, win.length]),
