@@ -16,6 +16,7 @@ const LOOKAHEAD = 16;
 const STATES = {
   enc_kv: [4, 2, 1, 4, 60, 24], dec_kv: [4, 2, 1, 4, 122, 40], enc_pos: [1], dec_pos: [1],
   stem_buf: [1, 88, 3], conv_buf: [1, 120, 90], phase_state: [1], ola_tail: [1, 212], noise_pos: [1],
+  f0_prev: [1], // only in models exported with --smooth-joins
 };
 const INT64 = new Set(["enc_pos", "dec_pos", "noise_pos"]);
 let ort, session, vocab;
@@ -52,7 +53,7 @@ const loadVoice = async (id) =>
   (voices[id] ??= new Float32Array(await (await fetch(`./model/voices/${id}.bin`)).arrayBuffer()));
 
 const zeros = () =>
-  Object.fromEntries(Object.entries(STATES).map(([k, dims]) => {
+  Object.fromEntries(Object.entries(STATES).filter(([k]) => session.inputNames.includes(k)).map(([k, dims]) => {
     const n = dims.reduce((a, b) => a * b, 1);
     return [k, INT64.has(k)
       ? new ort.Tensor("int64", new BigInt64Array(n), dims)

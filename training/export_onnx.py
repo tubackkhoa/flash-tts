@@ -194,13 +194,34 @@ class StreamingChotuV03TTS(nn.Module):
     """Unified 100% stateful streaming Chotu-TTS v0.3 (native 80 Hz, no voice_table inside)."""
 
     def __init__(
-        self, pred: ChotuV03Predictor, voc: ChotuV03Vocoder, creak_frames: int = 32
+        self, pred: ChotuV03Predictor, voc: ChotuV03Vocoder, creak_frames: int = 32,
+        smooth_joins: bool = False,
     ) -> None:
         super().__init__()
         self.pred = pred.eval()
         self.voc = voc.eval()
         # Future frames a committed frame can depend on: each decoder loop looks ahead, then the vocoder one frame.
         self.dec_reach = pred.decoder.num_loops * pred.decoder.lookahead + 1
+        # Smooth joins remove a rattle at the frame rate (80 Hz) that the plain overlap-add leaves:
+        # pitch moves in a straight line between frame centres instead of in steps, so overlapping
+        # frames agree on the phase of high harmonics, and breath noise overlaps at constant power.
+        # No weights change. It adds one state, the pitch of the last frame of the previous chunk.
+        self.smooth_joins = smooth_joins
+        if smooth_joins:
+            n = torch.arange(self.voc.win_out, dtype=torch.float32)
+            hop, mid = float(self.voc.hop_out), self.voc.win_out / 2.0
+            before, after = torch.clamp(n, max=mid), torch.clamp(n - mid, min=0.0)
+            # Phase added by the slope from the previous frame (up to the centre) and to the next (after it).
+            self.register_buffer("glide_prev", (0.5 * before * before - mid * before) / hop)
+            self.register_buffer("glide_next", 0.5 * after * after / hop)
+            self.hop_prev = -mid * mid / (2.0 * hop)  # the same two terms at the start of the next frame
+            self.hop_next = (hop - mid) ** 2 / (2.0 * hop)
+            # Same noise as the vocoder's bank, without the fade-in window: with the fade-out
+            # that follows, two overlapping frames then sum to constant power instead of dipping.
+            rng = np.random.default_rng(12345)
+            spec = np.fft.rfft(rng.standard_normal((64, self.voc.win_out)).astype(np.float32), axis=-1)
+            self.voc.noise_re = torch.from_numpy(spec.real.astype(np.float32))
+            self.voc.noise_im = torch.from_numpy(spec.imag.astype(np.float32))
 
         # Drop voice_table from the exported graph so voices live externally in voices/*.bin.
         if hasattr(self.pred, "voice_table"):
@@ -237,7 +258,10 @@ class StreamingChotuV03TTS(nn.Module):
         phase_state = torch.zeros((batch_size,), dtype=torch.float32)
         ola_tail = torch.zeros((batch_size, v.ola_tail), dtype=torch.float32)
         noise_pos = torch.zeros((1,), dtype=torch.int64)
-        return enc_kv, dec_kv, enc_pos, dec_pos, stem_buf, conv_buf, phase_state, ola_tail, noise_pos
+        states = (enc_kv, dec_kv, enc_pos, dec_pos, stem_buf, conv_buf, phase_state, ola_tail, noise_pos)
+        if self.smooth_joins:
+            states += (torch.zeros((batch_size,), dtype=torch.float32),)  # f0_prev: none yet
+        return states
 
     @staticmethod
     def _film_table(film: torch.Tensor, n: int, dim: int) -> torch.Tensor:
@@ -287,6 +311,8 @@ class StreamingChotuV03TTS(nn.Module):
         ola_tail: torch.Tensor,
         noise_pos: torch.Tensor,
         t_commit: torch.Tensor,
+        log_f0_next: torch.Tensor | None = None,
+        f0_prev: torch.Tensor | None = None,
     ):
         voc = self.voc
         bsz = 1
@@ -320,7 +346,15 @@ class StreamingChotuV03TTS(nn.Module):
         n_samples = t_syn * voc.hop_out
         two_pi = 2.0 * math.pi
         f0_s = torch.exp(log_f0_80)  # already clamped by the caller
-        dphi = (two_pi / FS) * f0_s * voc.hop_out
+        if log_f0_next is not None:
+            # Slopes to each frame from the one before and to the one after. Zero in f0_prev
+            # means there is no earlier frame, so the first one starts flat.
+            first = torch.where(f0_prev > 0.0, f0_prev, f0_s[:, 0]).unsqueeze(1)
+            rise_in = f0_s - torch.cat([first, f0_s[:, :-1]], dim=1)
+            rise_out = torch.exp(log_f0_next) - f0_s
+            dphi = (two_pi / FS) * (f0_s * voc.hop_out + rise_in * self.hop_prev + rise_out * self.hop_next)
+        else:
+            dphi = (two_pi / FS) * f0_s * voc.hop_out
         dphi = dphi - two_pi * torch.floor(dphi / two_pi)
         p_end = phase_state.unsqueeze(1) + torch.cumsum(dphi, dim=1)
         p_start = torch.cat([phase_state.unsqueeze(1), p_end[:, :-1]], dim=1)
@@ -329,6 +363,12 @@ class StreamingChotuV03TTS(nn.Module):
 
         omega = (two_pi / FS) * f0_s.unsqueeze(-1)
         theta = p_start.unsqueeze(-1) + omega * voc.win_n.view(1, 1, voc.win_out)
+        if log_f0_next is not None:
+            # Each frame holds its pitch at its centre, as before, so the contour does not shift
+            # in time; where two frames overlap they now follow the same line.
+            theta = theta + (two_pi / FS) * (
+                rise_in.unsqueeze(-1) * self.glide_prev + rise_out.unsqueeze(-1) * self.glide_next
+            )
         k_nyq = torch.clamp(torch.floor((0.45 * FS) / f0_s), min=1.0).unsqueeze(-1)
         r = 0.55 + 0.435 * torch.sigmoid(raw_r + 1.5)
         r2 = r * r
@@ -402,6 +442,7 @@ class StreamingChotuV03TTS(nn.Module):
             new_phase,
             new_ola_tail,
             new_noise_pos,
+            f0_s[:, -1],
         )
 
     def forward(
@@ -418,6 +459,7 @@ class StreamingChotuV03TTS(nn.Module):
         phase_state: torch.Tensor,
         ola_tail: torch.Tensor,
         noise_pos: torch.Tensor,
+        f0_prev: torch.Tensor | None = None,
     ):
         p = self.pred
         ids = phoneme_chunk.to(torch.int64).clamp(0, p.pad_id)
@@ -499,6 +541,7 @@ class StreamingChotuV03TTS(nn.Module):
             new_phase,
             new_ola_tail,
             new_noise_pos,
+            new_f0_prev,
         ) = self._vocoder_stream(
             log_f0_all[:, :t_commit],
             voicing_all[:, :t_commit],
@@ -512,8 +555,11 @@ class StreamingChotuV03TTS(nn.Module):
             ola_tail,
             noise_pos,
             dec_commit_len,
+            # Pitch of the frame after each committed one; past the end of the sentence it holds.
+            torch.cat([log_f0_all, log_f0_all[:, -1:]], dim=1)[:, 1 : t_commit + 1] if self.smooth_joins else None,
+            f0_prev,
         )
-        return (
+        outs = (
             audio_chunk,
             new_enc_kv,
             new_dec_kv,
@@ -525,6 +571,7 @@ class StreamingChotuV03TTS(nn.Module):
             new_ola_tail,
             new_noise_pos,
         )
+        return (*outs, new_f0_prev) if self.smooth_joins else outs
 
 
 def run_ort_stream(
@@ -628,6 +675,9 @@ def main() -> None:
     ap.add_argument("--creak-frames", type=int, default=32, help="0 keeps the full 64-frame creak bank")
     ap.add_argument("--chunk-size", type=int, default=8)
     ap.add_argument("--lookahead", type=int, default=8)
+    ap.add_argument("--smooth-joins", action="store_true",
+                    help="Glide pitch between frames and overlap breath noise at constant power: "
+                         "removes a rattle at the frame rate. The output then differs from the PyTorch model.")
     ap.add_argument("--skip-smoke", action="store_true", help="Skip ORT streaming smoke tests")
     args = ap.parse_args()
 
@@ -661,7 +711,12 @@ def main() -> None:
         _, lf0, voi, mcep, bap, lat, energy = pred.infer_single(ids_full, spk_0)
         pt_full = voc(lf0, voi, mcep, bap, lat, energy, dec_spk=pred.get_dec_spk(spk_0)).squeeze().numpy()
 
-    stream_mod = StreamingChotuV03TTS(pred, voc, creak_frames=args.creak_frames).eval()
+    if args.smooth_joins and "f0_prev" not in INPUT_NAMES:
+        INPUT_NAMES.append("f0_prev")
+        OUTPUT_NAMES.append("new_f0_prev")
+    stream_mod = StreamingChotuV03TTS(
+        pred, voc, creak_frames=args.creak_frames, smooth_joins=args.smooth_joins
+    ).eval()
 
     with torch.no_grad():
         st = list(stream_mod.init_states(1))
@@ -813,6 +868,7 @@ def main() -> None:
         "chunk_size_default": args.chunk_size,
         "lookahead_default": args.lookahead,
         "creak_frames": args.creak_frames,
+        "smooth_joins": args.smooth_joins,
         "state_shapes": {k: list(v.shape) for k, v in zip(INPUT_NAMES[3:], init_st)},
         "pt_stream_vs_full": {
             "full_len": int(len(pt_full)),

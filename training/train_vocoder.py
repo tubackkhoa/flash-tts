@@ -213,6 +213,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--freeze-predictor", action="store_true",
                     help="Train only the vocoder, on the frozen predictor's own features. Use when "
                          "adversarial training would damage a predictor that is already intelligible")
+    ap.add_argument("--train-latent", action="store_true",
+                    help="With --freeze-predictor: still train the predictor's latent output, the free channel "
+                         "it passes to the vocoder. Durations and acoustic features stay exactly as they were.")
     ap.add_argument("--pred-w-latent", type=float, default=0.0,
                     help="Weight of the latent->0 regularizer (default 0: latent feeds the vocoder)")
     ap.add_argument("--w-wss", type=float, default=0.0, help="Speaker-similarity loss weight (0 = off)")
@@ -373,6 +376,13 @@ def main(argv: list[str] | None = None) -> int:
     ))
     t0 = time.perf_counter()
     pred_frozen: bool | None = None
+    latent_only = args.freeze_predictor and args.train_latent
+    if latent_only:
+        lat_0 = 2 + predictor.n_mcep + predictor.n_bap
+        keep = torch.ones(predictor.out_dim, dtype=torch.bool, device=args.device)
+        keep[lat_0 : lat_0 + predictor.n_latent] = False  # rows of the output layer that must not move
+        head_w0 = predictor.out_head.weight.detach().clone()
+        head_b0 = predictor.out_head.bias.detach().clone()
     for step in range(start_step, args.steps):
         freeze_pred = step < args.freeze_pred_steps
         if freeze_pred and pred_frozen is not True:
@@ -385,6 +395,9 @@ def main(argv: list[str] | None = None) -> int:
                 p.requires_grad_(not args.freeze_predictor)
             predictor.train(not args.freeze_predictor)
             pred_frozen = False
+            if latent_only:
+                predictor.out_head.weight.requires_grad_(True)
+                predictor.out_head.bias.requires_grad_(True)
 
         scale = lr_scale(step, args.steps, args.warmup_steps, args.min_lr_ratio, args.lr_schedule)
         for group in opt_g.param_groups:
@@ -415,8 +428,10 @@ def main(argv: list[str] | None = None) -> int:
                 dec_spk = predictor.get_dec_spk(b["spk"])
             p_loss = None
         else:
-            with torch.set_grad_enabled(not args.freeze_predictor):
+            with torch.set_grad_enabled(not args.freeze_predictor or latent_only):
                 out, p_loss, p_parts = _e2e_features(predictor, b, pred_cfg, amp_ctx=_amp_ctx)
+            if latent_only:
+                p_loss = None  # the feature outputs are held fixed below, so there is nothing to fit
             lf0 = out["lf0"][:, :t_use]
             voi = out["voi"][:, :t_use]
             mcep = out["mcep"][:, :t_use]
@@ -500,6 +515,10 @@ def main(argv: list[str] | None = None) -> int:
         else:
             torch.nn.utils.clip_grad_norm_(gen_params, 1.0)
             opt_g.step()
+        if latent_only:
+            with torch.no_grad():  # put back every output row but the latent ones
+                predictor.out_head.weight[keep] = head_w0[keep]
+                predictor.out_head.bias[keep] = head_b0[keep]
 
         if (step + 1) % args.log_every == 0:
             parts = floats(parts)
