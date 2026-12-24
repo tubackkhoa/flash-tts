@@ -37,6 +37,7 @@ from training.discriminators import (
 )
 from training.eval import audio_metrics, duration_eval
 from training.perceptual import PerceptualLosses
+from training.smooth_vocoder import SmoothJoinVocoder
 from training.train import (
     _loss_from_outputs,
     _maybe_init_feature_stats,
@@ -203,9 +204,16 @@ def main(argv: list[str] | None = None) -> int:
                     help="Copy --init-ckpt speaker vectors into voice_table[:, enc_dim:]")
     ap.add_argument("--disc-size", choices=["full", "medium", "fast", "small"], default="medium",
                     help="Discriminator size preset (default: medium)")
+    ap.add_argument("--smooth-joins", action="store_true",
+                    help="Train on the frame joining that export_onnx.py --smooth-joins ships. Use it whenever "
+                         "the model will be exported that way")
+    ap.add_argument("--init-disc", action="store_true",
+                    help="Also start the discriminator from --init-ckpt (same --disc-size), to continue a vocoder "
+                         "that was already trained adversarially")
     ap.add_argument("--w-adv", type=float, default=1.0)
     ap.add_argument("--w-fm", type=float, default=2.0)
-    ap.add_argument("--w-mel", type=float, default=15.0)
+    ap.add_argument("--w-mel", type=float, default=15.0,
+                    help="Mel L1 weight. With --w-wss/--w-utmos on, 5 gave a more natural voice than 15")
     ap.add_argument("--w-spec", type=float, default=1.0)
     ap.add_argument("--w-pred", type=float, default=1.0, help="Predictor feature/duration loss weight")
     ap.add_argument("--freeze-pred-steps", type=int, default=0,
@@ -258,7 +266,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     predictor = ChotuV03Predictor(pred_model_cfg).to(args.device).train()
-    voc = ChotuV03Vocoder(voc_model_cfg).to(args.device).train()
+    voc = (SmoothJoinVocoder if args.smooth_joins else ChotuV03Vocoder)(voc_model_cfg).to(args.device).train()
     if args.disc_size == "small":
         disc = CombinedDiscriminators(
             periods=(2, 3),
@@ -297,6 +305,9 @@ def main(argv: list[str] | None = None) -> int:
             raise KeyError(f"{args.init_ckpt}: no vocoder_state_dict")
         missing, unexpected = voc.load_state_dict(sd, strict=False)
         print(f"[init] {args.init_ckpt}: missing={len(missing)} unexpected={len(unexpected)}", flush=True)
+        if args.init_disc:
+            disc.load_state_dict(init_ck["disc_state_dict"])
+            print(f"[init] discriminator <- {args.init_ckpt}", flush=True)
         if args.init_voice_table:
             res = _init_voice_table_from_spk_emb(predictor, init_ck)
             if res is not None:

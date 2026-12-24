@@ -66,6 +66,21 @@ uv run python training/train_vocoder.py \
 
 > `--steps` is the **total** step count. When resuming from a checkpoint at step 1000, pass `--steps 2000` to run 1000 more steps. You can also bound runs by wall-clock time with `--max-minutes`.
 
+### Polishing the vocoder for the smooth-joins export
+
+`export_onnx.py --smooth-joins` joins frames differently from the plain vocoder, so train on the same joining, and let the perceptual losses outweigh the mel loss:
+
+```bash
+uv run python training/train_vocoder.py \
+  --manifest out/data/manifest_with_feats.jsonl --out-dir runs/v03_polish --steps 1500 \
+  --init-ckpt runs/v03_s3/checkpoints/v03_s3_latest.pt --init-predictor runs/v03_s3/checkpoints/v03_s3_latest.pt \
+  --init-disc --disc-size fast --smooth-joins --w-mel 5 --w-wss 10 --w-utmos 1 \
+  --freeze-predictor --train-latent --no-init-voice-table --batch-size 4 --crop-frames 128 \
+  --lr-voc-mult 1.0 --lr-d 1e-4 --warmup-steps 50
+```
+
+On the cloned Vietnamese voice this raised speaker similarity from 0.596 to 0.617 with the same reading errors (25 and 27 on 300 unseen lines). Most of the gain is there by step 1000. UTMOS also rises, but it is a training loss here, so judge naturalness by ear.
+
 ### Optional Perceptual Losses (`training/perceptual.py`)
 
 Loaded lazily only when enabled:

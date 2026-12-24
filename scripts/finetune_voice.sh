@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 # Fine-tune the Vietnamese base to one voice: align -> features -> 3 stages with early stop.
 # DATA holds text.jsonl and wavs/ (data/generate_vieneu_dataset.py --ref-audio ...).
-# Override: DATA, OUT_DIR, BASE, VOICE, DEVICE, S1, S2, S3, ASR_PY (python with Whisper), FROM, UNTIL (align|feats|s1|s2|s3).
+# Override: DATA, OUT_DIR, BASE, VOICE, DEVICE, S1, S2, S3, S4, ASR_PY (python with Whisper), FROM, UNTIL (align|feats|s1|s2|s3|s4).
+# s4 is optional (UNTIL=s4): it polishes the vocoder for the smooth-joins export with voice-likeness and
+# naturalness losses, and needs torchaudio for the latter.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 export PYTHONPATH="$PWD" PYTHONUNBUFFERED=1
 PY="${PY:-.venv/bin/python}"; DATA="${DATA:-out/vi/clone}"; OUT_DIR="${OUT_DIR:-runs/vi/clone}"
 BASE="${BASE:-runs/vi/main/s2/checkpoints/v03_s2_latest.pt}"; VOICE="${VOICE:-vn_clone}"; DEVICE="${DEVICE:-mps}"
-VOCAB="${VOCAB:-out/vi/vocab.json}"; S1="${S1:-500}"; S2="${S2:-2000}"; S3="${S3:-2000}"; FROM="${FROM:-align}"; UNTIL="${UNTIL:-s3}"
+VOCAB="${VOCAB:-out/vi/vocab.json}"; S1="${S1:-500}"; S2="${S2:-2000}"; S3="${S3:-2000}"; S4="${S4:-1500}"; FROM="${FROM:-align}"; UNTIL="${UNTIL:-s3}"
 M="$DATA/feats/manifest_with_feats.jsonl"; mkdir -p "$OUT_DIR"; started=0
-for step in align feats s1 s2 s3; do
+for step in align feats s1 s2 s3 s4; do
   [ "$step" = "$FROM" ] && started=1
   [ "$started" = 1 ] || continue
   echo "=== $(date '+%H:%M:%S') $step"
@@ -30,6 +32,11 @@ for step in align feats s1 s2 s3; do
           --init-ckpt runs/vi/init/vocoder.pt --device "$DEVICE" --steps "$S3" --freeze-predictor --no-init-voice-table --batch-size 8 --crop-frames 128 --disc-size fast --lr-g 1e-4 --lr-d 1e-4 --lr-voc-mult 1.0 \
           --warmup-steps 200 --eval-every 500 --save-every 500 --log-every 50 || echo "[stage 3 ended early]"
         wait ;;
+    s4) L="$OUT_DIR/s3/checkpoints/v03_s3_latest.pt"
+        "$PY" training/train_vocoder.py --manifest "$M" --out-dir "$OUT_DIR/s4" --init-ckpt "$L" --init-predictor "$L" --init-disc \
+          --device "$DEVICE" --steps "$S4" --smooth-joins --w-mel 5 --w-wss 10 --w-utmos 1 --freeze-predictor --train-latent --no-init-voice-table \
+          --batch-size 4 --crop-frames 128 --disc-size fast --lr-g 1e-4 --lr-d 1e-4 --lr-voc-mult 1.0 --warmup-steps 50 \
+          --eval-every 0 --save-every 500 --log-every 50 ;;
   esac
   [ "$step" = "$UNTIL" ] && break
 done
